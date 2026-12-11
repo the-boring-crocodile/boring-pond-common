@@ -3,6 +3,8 @@
 The call itself is a fake here; the Crocodile and Pirates test it against real
 services."""
 import asyncio
+import base64
+import binascii
 import hashlib
 import json
 import tempfile
@@ -20,6 +22,12 @@ from boring_worker_kit.services import CALL_TIMEOUT_SECONDS, Services
 
 def sha(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+# A one-pixel PNG. Its bytes include non-UTF-8 data.
+PNG_DATA = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8"
+            "/x8AAwMCAO+jfZkAAAAASUVORK5CYII=")
+PNG = base64.b64decode(PNG_DATA)
 
 
 def ref(path, **extra):
@@ -87,6 +95,68 @@ class FileRefsTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(Refused):  # a read-only root
             await self.run_call({}, {"root": "notes", "path": "n.txt", "expected_sha256": None})
         self.assertEqual(len(self.calls), 1)  # only the first call reached the service
+
+    async def test_png_is_written_as_bytes_and_replaced_by_hash(self):
+        image = {"mime_type": "image/png", "data": PNG_DATA, "bytes": len(PNG),
+                 "sha256": hashlib.sha256(PNG).hexdigest()}
+        target = {"root": "work", "path": "shot.png", "expected_sha256": None, "format": "png"}
+        first = await self.run_call(image, target)  # MCP's single text item with JSON
+        self.assertEqual((self.work / "shot.png").read_bytes(), PNG)
+        self.assertEqual(first["saved_to"]["sha256"], image["sha256"])
+        self.assertNotIn("content", first)
+        with self.assertRaises(Refused) as caught:
+            await self.run_call(image, target)
+        self.assertEqual(caught.exception.code, "stale")
+        self.assertEqual(len(self.calls), 1)
+        target["expected_sha256"] = first["saved_to"]["sha256"]
+        second = await self.run_call(image, target)
+        self.assertEqual(second["saved_to"], first["saved_to"])
+
+    async def test_png_policy_limit_and_atomic_creation(self):
+        target = {"root": "work", "path": "shot.png", "expected_sha256": None, "format": "png"}
+        limit = self.files.policy.limits["max_file_bytes"]
+
+        def screenshot(size):
+            text = b"tEXtTitle\x00" + b"x" * (size - len(PNG) - 18)
+            data = PNG[:-12] + (len(text)-4).to_bytes(4, "big") + text + binascii.crc32(text).to_bytes(4, "big") + PNG[-12:]
+            assert len(data) == size
+            return data, {"mime_type": "image/png", "data": base64.b64encode(data).decode(),
+                          "bytes": size, "sha256": hashlib.sha256(data).hexdigest()}
+
+        data, image = screenshot(limit)
+        answers = await asyncio.gather(*(file_refs.save(self.files, target, image, []) for _ in range(2)))
+        assert (self.work / "shot.png").read_bytes() == data
+        assert sum("saved_to" in answer for answer in answers) == 1
+        assert next(answer["save_to_refused"] for answer in answers if "save_to_refused" in answer)["code"] == "stale"
+        new_target = {**target, "expected_sha256": image["sha256"]}
+        _, too_large = screenshot(limit + 1)
+        refused = await file_refs.save(self.files, new_target, too_large, [])
+        assert refused["save_to_refused"]["code"] == "limit"
+        assert (self.work / "shot.png").read_bytes() == data
+
+    async def test_invalid_png_answers_leave_the_target_untouched(self):
+        image = {"mime_type": "image/png", "data": PNG_DATA, "bytes": len(PNG),
+                 "sha256": hashlib.sha256(PNG).hexdigest()}
+        target_path = self.work / "shot.png"
+        target_path.write_bytes(PNG)
+        target = {"root": "work", "path": "shot.png", "expected_sha256": image["sha256"], "format": "png"}
+        cases = [
+            ({"structuredContent": image, "isError": True}, "invalid_request"),
+            ({"content": [{"type": "text", "text": "C:/only-a-server-path.png"}]}, "invalid_request"),
+            ({**image, "mime_type": "image/jpeg"}, "invalid_request"),
+            ({**image, "data": PNG_DATA + "!"}, "invalid_request"),
+            ({**image, "sha256": "0" * 64}, "invalid_request"),
+            ({**image, "bytes": len(PNG) - 1}, "invalid_request"),
+            ({**image, "bytes": self.files.policy.limits["max_file_bytes"] + 1}, "limit"),
+        ]
+        for reply, code in cases:
+            async def service(arguments, timeout):
+                return reply
+            with self.subTest(reply=reply):
+                result = await file_refs.call_service(self.files, {}, target, service)
+                self.assertEqual(result["save_to_refused"]["code"], code)
+                self.assertNotIn("saved_to", result)
+                self.assertEqual(target_path.read_bytes(), PNG)
 
     async def test_an_answer_survives_a_failed_save(self):
         real = self.files.call
@@ -283,7 +353,7 @@ class DeadlineTest(unittest.TestCase):
             self.assertEqual(deadlines.budget(bad, 103), 103.0)  # absent, not a number, or too large: the cap
         for none_left in (0, -1, -10**400, float("-inf")):
             self.assertEqual(deadlines.budget(none_left, 103), 0.0)  # never widened to the cap
-        self.assertEqual(deadlines.SERVICE_OPERATION_SECONDS, CALL_TIMEOUT_SECONDS + 15.0)
+        self.assertEqual(deadlines.SERVICE_OPERATION_SECONDS, CALL_TIMEOUT_SECONDS + deadlines.REPLY_MARGIN_SECONDS)
 
 
 class ServiceTimeoutTest(unittest.IsolatedAsyncioTestCase):

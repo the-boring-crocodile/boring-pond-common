@@ -7,6 +7,8 @@ import re
 import subprocess
 import time
 
+from boring_registry import FOREGROUND_REQUEST_SECONDS as FOREGROUND_REQUEST_SECONDS
+
 from .validation import MAX_JOB_SECONDS
 from .settings import ExecutionSettings as EnvironmentSettings
 from .settings import valid_unit_prefix
@@ -14,7 +16,6 @@ from .settings import valid_unit_prefix
 USEC_INFINITY = 2**64 - 1
 TASK_OVERHEAD_SECONDS = 10
 HOST_INSPECTION_SECONDS = 3
-FOREGROUND_REQUEST_SECONDS = 103
 _UNIT = re.compile(r"[A-Za-z0-9_-]+\Z")
 
 

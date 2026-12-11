@@ -21,11 +21,12 @@ import contextvars
 import json
 import time
 from collections.abc import Awaitable, Callable, Generator
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any, TypeVar, cast
 
 import httpx2
 import mcp_types as types
-from boring_registry import PING_TIMEOUT_SECONDS, POND_CALL_SECONDS, Entry, Registry
+from boring_registry import POND_BUDGET_HEADER, PING_TIMEOUT_SECONDS, POND_CALL_SECONDS, Entry, Registry
 from mcp.client import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
@@ -43,6 +44,8 @@ class ServiceFailure(RuntimeError):
 
 MAX_SERVICES = 32
 CALL_TIMEOUT_SECONDS = POND_CALL_SECONDS
+MAX_TOOL_PAGES = 20
+MAX_TOOLS = 1000
 # The SDK prefixes a tool's ToolError text with this and the tool's name.
 TOOL_ERROR_PREFIX = "Error executing tool "
 _T = TypeVar("_T")
@@ -64,6 +67,7 @@ class _Bearer(httpx2.Auth):
             yield request
             return
         request.headers["Authorization"] = f"Bearer {call['token']}"
+        request.headers[POND_BUDGET_HEADER] = str(max(0, int((call["deadline"] - time.monotonic()) * 1000)))
         call["status"] = (yield request).status_code
 
 
@@ -112,9 +116,10 @@ class Services:
     def __init__(self, pond: str, registry: Registry | None = None) -> None:
         self.pond = pond
         self.registry = registry or Registry()
-        # One HTTP client (one connection pool) for every service request.
+        # Stateless service requests share connections, but never cookies.
+        cookies = CookieJar(policy=DefaultCookiePolicy(allowed_domains=()))
         self.http = httpx2.AsyncClient(auth=_Bearer(), timeout=httpx2.Timeout(CALL_TIMEOUT_SECONDS),
-                                      trust_env=False)
+                                      trust_env=False, cookies=cookies)
 
     async def _request(self, url: str, call: dict[str, Any] | None,
                        send: Callable[[Client], Awaitable[_T]]) -> _T:
@@ -191,7 +196,7 @@ class Services:
         limit = CALL_TIMEOUT_SECONDS if timeout is None else min(CALL_TIMEOUT_SECONDS, timeout)
         if limit <= 0:
             raise Refused("not_admitted", f"no time left for {method} to {name}; nothing was sent")
-        call: dict[str, Any] = {"token": token}
+        call: dict[str, Any] = {"token": token, "deadline": time.monotonic() + limit}
         try:
             return await asyncio.wait_for(self._request(url, call, send), limit)
         except httpx2.ConnectError:
@@ -233,10 +238,28 @@ class Services:
                        timeout: float | None = None) -> dict[str, object]:
         """The service's tools, as its MCP tools/list states them."""
         entry = self._granted(name, grant) if grant is not None else self._available(name)
-        listed = await self._call(entry, token, "tools/list", lambda client: client.session.send_request(
-            types.ListToolsRequest(), types.ListToolsResult), timeout)
+        async def list_all(client: Client) -> list[types.Tool]:
+            tools: list[types.Tool] = []
+            seen: set[str] = set()
+            cursor: str | None = None
+            for _ in range(MAX_TOOL_PAGES):
+                request = (types.ListToolsRequest() if cursor is None else
+                           types.ListToolsRequest(params=types.PaginatedRequestParams(cursor=cursor)))
+                page = await client.session.send_request(request, types.ListToolsResult)
+                tools.extend(page.tools)
+                if len(tools) > MAX_TOOLS:
+                    raise Refused("limit", "the service lists too many tools")
+                cursor = page.next_cursor
+                if cursor is None:
+                    return tools
+                if not cursor or cursor in seen:
+                    raise Refused("upstream_error", "the service returned an invalid tool-list cursor")
+                seen.add(cursor)
+            raise Refused("limit", "the service lists too many pages of tools")
+
+        tools = await self._call(entry, token, "tools/list", list_all, timeout)
         return {"service": name, "tools": [tool.model_dump(by_alias=True, mode="json", exclude_none=True)
-                                           for tool in listed.tools]}
+                                           for tool in tools]}
 
     async def call(self, name: object, tool: object, arguments: object, token: object, *,
                    grant: dict[str, object] | None = None, timeout: float | None = None) -> dict[str, object]:

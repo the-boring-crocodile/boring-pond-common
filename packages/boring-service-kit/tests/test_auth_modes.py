@@ -28,7 +28,7 @@ def test_crocodile_uses_one_authority_and_current_introspection_roles(tmp_path):
         try:
             instance = ServiceConfig(crocodile(tmp_path, cp))
             assert instance.watchdog is not None
-            assert instance.call_limit == 28.0
+            assert instance.call_limit == 96.0
             verifier = instance.token_verifier
             now = [time.time()]
             verifier.clock = lambda: now[0]

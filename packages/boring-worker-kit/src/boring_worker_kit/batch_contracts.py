@@ -3,19 +3,15 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Annotated, Literal, Union
+from typing import Annotated, Literal, Union, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator
 
-from .framing import MAX_COMMAND_BYTES, MAX_FRAME_BYTES
-from .inputs import ExecTimeoutSeconds, JobTimeoutSeconds, ReceiptLimit
-from .outcomes import Refused
+from boring_registry import FOREGROUND_REQUEST_SECONDS
 
-# A wait step is bounded by the batch's own overall ceiling, not the standalone
-# tool's 0..60 default-45 policy: the remaining batch deadline clamps it further
-# at run time (WorkerServer.run_batch_step), matching "inside a batch: 0 up to
-# the remaining batch time" from the wait decision.
-BatchWaitSeconds = Annotated[float, Field(strict=True, allow_inf_nan=False, ge=0, le=103)]
+from .framing import MAX_COMMAND_BYTES, MAX_FRAME_BYTES
+from .inputs import ExecTimeoutSeconds, JobTimeoutSeconds, JobWaitMode, JobWaitSeconds, ReceiptLimit
+from .outcomes import Refused
 
 BATCH_MAX_STEPS = 24
 BATCH_RESULT_BYTES = 768 * 1024
@@ -118,7 +114,8 @@ class JobSelectorArgs(Arguments):
 
 class JobWaitArgs(Arguments):
     job_ids: list[str] = Field(min_length=1, max_length=32)
-    wait_seconds: BatchWaitSeconds = 45
+    wait_seconds: JobWaitSeconds = 45
+    mode: JobWaitMode = "all"
 
 
 class StepBase(Arguments):
@@ -202,16 +199,16 @@ class ServiceListStep(StepBase):
     arguments: Arguments = Field(default_factory=Arguments)
 
 
-BatchStep = Annotated[Union[ReadStep, WriteStep, PatchStep, ReadBytesStep, WriteBytesStep, ListStep, SearchStep,
-                             ExecStep, JobStartStep, JobListStep,
-                             JobOutputStep, JobStopStep, JobWaitStep, ServiceListStep],
-                    Field(discriminator="method")]
+WorkerStep = Union[ReadStep, WriteStep, PatchStep, ReadBytesStep, WriteBytesStep, ListStep, SearchStep,
+                   ExecStep, JobStartStep, JobListStep, JobOutputStep, JobStopStep, JobWaitStep, ServiceListStep]
+BATCH_STEP_TYPES: tuple[type[StepBase], ...] = get_args(WorkerStep)
+BatchStep = Annotated[WorkerStep, Field(discriminator="method")]
 
 
 class BatchRequest(Arguments):
     operations: list[BatchStep] = Field(min_length=1, max_length=BATCH_MAX_STEPS)
     on_error: Literal["stop", "continue"] = "stop"
-    timeout_seconds: Annotated[float, Field(strict=True, allow_inf_nan=False, ge=0.1, le=103)] | None = None
+    timeout_seconds: Annotated[float, Field(strict=True, allow_inf_nan=False, ge=0.1, le=FOREGROUND_REQUEST_SECONDS)] | None = None
 
     @field_validator("operations")
     @classmethod

@@ -23,7 +23,8 @@ from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import ConfigDict, ValidationError
 
 from .calllog import CallLog
-from .outcomes import Outcome
+from .outcomes import Outcome, Refused
+from .pond import remaining_call_seconds
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True,
                             open_world_hint=False)
@@ -51,6 +52,8 @@ def as_mcp_tool(fn: Callable[..., dict[str, Any]], log: CallLog) -> Callable[...
     def wrapper(*args: Any, **kwargs: Any) -> CallToolResult:
         started = time.monotonic()
         try:
+            if remaining_call_seconds(1.0) <= 0:
+                raise Refused("not_admitted", "foreground budget expired before service dispatch")
             result = compact(fn(*args, **kwargs))
             log.record(fn.__name__, kwargs, "succeeded", None, started, len(result.content[0].text))
             return result

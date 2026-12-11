@@ -76,7 +76,7 @@ def test_proxy_acknowledgement_is_strictly_boolean(tmp_path, value):
 def test_call_limit_is_owned_by_crocodile_mode(tmp_path):
     cp = FakeControlPlane()
     try:
-        assert configured(tmp_path, cp).call_limit == 28.0
+        assert configured(tmp_path, cp).call_limit == 96.0
     finally:
         cp.close()
     path = tmp_path / "config.json"

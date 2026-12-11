@@ -10,6 +10,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+
+import pytest
 from pathlib import Path
 from typing import Any, Callable
 
@@ -19,7 +21,7 @@ from boring_service_kit.access import calling_author, permitted
 from boring_service_kit.calllog import CallLog
 from boring_service_kit.http import ServiceConfig
 from boring_service_kit.outcomes import Refused
-from boring_service_kit.pond import ControlPlane, Registration, attach_heartbeat
+from boring_service_kit.pond import ControlPlane, Registration, attach_heartbeat, remaining_call_seconds
 from boring_service_kit.testing import CLIENT_ID, OWN_URL, SECRET, FakeControlPlane, mcp_headers, mcp_meta
 from boring_service_kit.testing import Service as HarnessService
 from boring_service_kit.tools import READ_ONLY, as_mcp_tool, refuse_unknown_arguments
@@ -38,7 +40,10 @@ def make_server(auth: dict[str, Any], on_discover: Any) -> MCPServer:
         """Always refuses."""
         raise Refused("invalid_request", reason)
 
-    for fn in (whoami, refuse):
+    def budget() -> dict[str, Any]:
+        return {"remaining": remaining_call_seconds(200)}
+
+    for fn in (whoami, refuse, budget):
         server.tool(annotations=READ_ONLY)(as_mcp_tool(permitted(fn, "reader"), log))
     refuse_unknown_arguments(server)
     return server
@@ -274,4 +279,52 @@ def test_published_outcome_tools_are_text_only_with_flat_details(tmp_path):
                 assert json.loads(result["content"][0]["text"]) == {
                     "status": status, "code": "timeout", "message": "fixture deadline",
                     "retry_after_seconds": 3}
+    run(scenario())
+
+
+@pytest.mark.parametrize(("header", "bounds"), [(None, (90, 96)), ("400", (0, 0.4)),
+                                                ("0", None), ("bad", None)])
+def test_pond_budget_narrows_or_refuses_before_tool_dispatch(tmp_path, header, bounds):
+    async def scenario():
+        async with Service(tmp_path) as service:
+            headers = {**mcp_headers("tools/call"), "Authorization": "Bearer pond", "Mcp-Name": "budget"}
+            if header is not None:
+                headers["pond-budget-ms"] = header
+            body = {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                    "params": {"name": "budget", "arguments": {}, "_meta": mcp_meta("pond")}}
+            response = await service.client.post("/mcp", json=body, headers=headers)
+            result = response.json()["result"]
+            detail = json.loads(result["content"][0]["text"])
+            if bounds is None:
+                assert result["isError"] and detail["code"] == "not_admitted"
+            else:
+                lo, hi = bounds
+                assert lo < detail["remaining"] <= hi
+    run(scenario())
+
+
+def test_standalone_http_honours_explicit_budget_without_bypassing_auth():
+    from boring_service_kit.pond import McpApp
+
+    async def scenario():
+        seen = []
+
+        async def auth(*args):
+            seen.append(remaining_call_seconds(200))
+
+        async def bypass(*args):
+            pytest.fail("standalone route cannot skip auth")
+
+        app = McpApp(auth, bypass, "/mcp", discover_bypass=False)
+        scope = {"type": "http", "path": "/mcp", "headers": []}
+        await app(scope, None, None)
+        assert seen.pop() == 200
+        scope["headers"] = [(b"pond-budget-ms", b"500"),
+                            (b"mcp-method", b"server/discover"),
+                            (b"mcp-protocol-version", b"2026-07-28")]
+        await app(scope, None, None)
+        assert 0 < seen.pop() < .5
+        scope["headers"].append((b"pond-budget-ms", b"90000"))
+        await app(scope, None, None)
+        assert seen.pop() == 0
     run(scenario())

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.8.1
+
+- Workers share one 103-second foreground budget across preparation, dispatch
+  and reply. Service calls receive the time remaining in the originating request.
+  The service transport cap rises from 30 to 98 seconds. Registered services
+  have up to 96 seconds and honour shorter budgets. Keyed backends also
+  honour an explicit remaining budget forwarded by Tender.
+- A service result containing an inline PNG is saved atomically within the
+  configured file byte limit. WorkerKit also exposes its batch step types for
+  composing tool schemas.
+- Direct service discovery follows tool-list cursors within the caller's budget.
+  Stateless service calls and heartbeats keep no HTTP cookie state.
+
 ## 0.8.0 — 2026-11-19
 
 ### Upgrading

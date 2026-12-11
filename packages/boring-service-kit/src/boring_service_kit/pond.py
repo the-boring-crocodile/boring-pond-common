@@ -34,6 +34,7 @@ import math
 import socket
 import time
 from contextlib import closing, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -41,7 +42,7 @@ from urllib.parse import urlsplit
 
 import httpx2
 import uvicorn
-from boring_registry import Watchdog
+from boring_registry import POND_BUDGET_HEADER, POND_CALL_MARGIN_SECONDS, POND_CALL_SECONDS, Watchdog
 from mcp.server.auth.provider import AccessToken
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp_types.version import MODERN_PROTOCOL_VERSIONS
@@ -156,19 +157,51 @@ def is_modern_discover(headers: list[tuple[bytes, bytes]]) -> bool:
             and versions[0].decode("latin-1") in MODERN_PROTOCOL_VERSIONS)
 
 
+# Relative wire budgets work across hosts with unrelated monotonic clocks.
+_call_deadline: ContextVar[float | None] = ContextVar("pond_call_deadline", default=None)
+
+
+def remaining_call_seconds(maximum: float) -> float:
+    end = _call_deadline.get()
+    return maximum if end is None else min(maximum, max(0.0, end - time.monotonic()))
+
+
 class McpApp:
     """Lets exactly the modern server/discover heartbeat skip the bearer check."""
 
-    def __init__(self, authenticated: ASGIApp, unauthenticated: ASGIApp, path: str) -> None:
+    def __init__(self, authenticated: ASGIApp, unauthenticated: ASGIApp, path: str,
+                 *, discover_bypass: bool = True) -> None:
         self.authenticated = authenticated
         self.unauthenticated = unauthenticated
         self.path = path
+        self.discover_bypass = discover_bypass
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http" and scope["path"] == self.path and is_modern_discover(scope["headers"]):
+        if scope["type"] != "http" or scope["path"] != self.path:
+            await self.authenticated(scope, receive, send)
+            return
+        headers = scope["headers"]
+        if self.discover_bypass and is_modern_discover(headers):
             await self.unauthenticated(scope, receive, send)
             return
-        await self.authenticated(scope, receive, send)
+        budgets = [value for name, value in headers if name == POND_BUDGET_HEADER.encode()]
+        if not budgets and not self.discover_bypass:
+            await self.authenticated(scope, receive, send)
+            return
+        limit = float(POND_CALL_SECONDS)
+        if budgets:
+            # An explicit budget also bounds keyed backends behind Tender.
+            # Ambiguous or invalid values grant no time.
+            milliseconds = budgets[0]
+            limit = (min(limit, int(milliseconds) / 1000)
+                     if len(budgets) == 1 and len(milliseconds) <= 12 and milliseconds.isdigit() else 0.0)
+        # Keep the same fraction for transmission on short batch steps.
+        usable = limit * (1 - POND_CALL_MARGIN_SECONDS / POND_CALL_SECONDS)
+        reset = _call_deadline.set(time.monotonic() + usable)
+        try:
+            await self.authenticated(scope, receive, send)
+        finally:
+            _call_deadline.reset(reset)
 
 
 def wrap_app(server: Any, own_url: str, discover_bypass: bool = True,
@@ -183,7 +216,7 @@ def wrap_app(server: Any, own_url: str, discover_bypass: bool = True,
                                                      allowed_hosts=[urlsplit(own_url).netloc]))
     if customize is not None:
         customize(sdk_app)
-    return McpApp(sdk_app, server.session_manager.handle_request, path) if discover_bypass else sdk_app
+    return McpApp(sdk_app, server.session_manager.handle_request, path, discover_bypass=discover_bypass)
 
 
 class Registration:

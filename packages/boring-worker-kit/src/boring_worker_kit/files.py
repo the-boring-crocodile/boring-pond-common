@@ -215,6 +215,16 @@ class FileTools:
         actual = {"operation": operation, "request_id": request.get("request_id", "direct"), **prepared}
         return await self._in_pool(partial(self._observed_call, operation, actual, batch_id, step_id))
 
+    async def write_whole(self, root: str, path: str, expected_sha256: str | None,
+                          data: bytes) -> dict[str, object]:
+        """Replace one complete binary file under the normal write policy and hash check."""
+        if len(data) > self.policy.limits["max_file_bytes"]:
+            raise Refused("limit", "file exceeds write limit")
+        operation = "file_write_bytes"
+        request = {"operation": operation, "request_id": "save-to", "root": root, "path": path,
+                   "expected_sha256": expected_sha256, "data": data}
+        return await self._in_pool(partial(self._observed_call, operation, request, None, None))
+
     async def read_whole(self, root: str, path: str, max_bytes: int) -> tuple[bytes, str]:
         """Read exact bytes and SHA-256 under read policy, with the caller's cap.
 
@@ -379,7 +389,9 @@ class FileTools:
                         mode = None  # Kernel umask/default ACL; no post-create chmod.
                     fmt = None
                     if operation == "file_write_bytes":
-                        chunk = _binary(args["data"])
+                        # Only write_whole supplies decoded bytes. Public calls pass prepare().
+                        data = args["data"]
+                        chunk = data if isinstance(data, bytes) else _binary(data)
                         write_offset = args.get("offset")
                         if write_offset is None:
                             payload = chunk

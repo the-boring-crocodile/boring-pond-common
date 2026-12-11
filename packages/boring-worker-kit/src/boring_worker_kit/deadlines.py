@@ -13,12 +13,9 @@ from __future__ import annotations
 import asyncio
 import math
 
-from boring_registry import POND_CALL_SECONDS
+from boring_registry import FOREGROUND_REQUEST_SECONDS, REPLY_MARGIN_SECONDS as REPLY_MARGIN_SECONDS
 
-REPLY_MARGIN_SECONDS = 5.0
-# A service operation: the service's own call (POND_CALL_SECONDS, the service
-# contract) plus reading file references before it and save_to after it.
-SERVICE_OPERATION_SECONDS = POND_CALL_SECONDS + 15.0
+SERVICE_OPERATION_SECONDS = FOREGROUND_REQUEST_SECONDS
 
 
 def budget(value: object, cap: float) -> float:

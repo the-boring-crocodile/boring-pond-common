@@ -14,6 +14,7 @@ file_write:
 - save_to {"root", "path", "expected_sha256"} writes the service's answer to
   that file (its text when the answer is one text item, else the answer as
   JSON) and returns where it was saved (`saved_to`) instead of the answer.
+  With "format": "png", a service's inline PNG record is saved as binary.
   When the save does not succeed after the service ran, the answer comes back
   with `save_to_refused` (a refusal: nothing was written) or `save_to_failed`
   (the write failed or did not finish in time: the file may or may not have
@@ -26,7 +27,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import copy
+import hashlib
 import json
 import posixpath
 from typing import Any
@@ -40,6 +43,7 @@ from .outcomes import Failed, Refused
 from .services import CALL_TIMEOUT_SECONDS
 
 MARKER = "$file"
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 MAX_REFERENCES = 16
 MAX_REFERENCE_BYTES = 512 * 1024  # all references of one call together
 MAX_INLINE_ANSWER = 1024 * 1024  # an answer that could not be saved and is larger is not returned inline
@@ -105,8 +109,11 @@ def prepare_call(files: FileTools, arguments: object, save_to: object = None) ->
 
 
 def _prepare_target(files: FileTools, target: dict[str, Any]) -> None:
-    files.prepare("file_write", {"root": target["root"], "path": target["path"], "content": "",
-                                 "expected_sha256": target["expected_sha256"]})
+    args = {"root": target["root"], "path": target["path"], "expected_sha256": target["expected_sha256"]}
+    if target.get("format") == "png":
+        files.prepare("file_write_bytes", {**args, "data": ""})
+    else:
+        files.prepare("file_write", {**args, "content": ""})
 
 
 async def _read(files: FileTools, target: dict[str, Any], budget: int) -> tuple[str, int]:
@@ -173,11 +180,14 @@ def check_save_to(save_to: object) -> dict[str, Any] | None:
     """save_to as given, checked before the call runs (None: not asked for)."""
     if save_to is None:
         return None
-    if (not isinstance(save_to, dict) or set(save_to) != {"root", "path", "expected_sha256"}
+    required = {"root", "path", "expected_sha256"}
+    if (not isinstance(save_to, dict) or not required <= set(save_to) <= required | {"format"}
             or not isinstance(save_to["root"], str) or not isinstance(save_to["path"], str)
-            or not (save_to["expected_sha256"] is None or isinstance(save_to["expected_sha256"], str))):
+            or not (save_to["expected_sha256"] is None or isinstance(save_to["expected_sha256"], str))
+            or save_to.get("format", "text") not in ("text", "png")):
         raise Refused("invalid_request", "save_to takes root, path and expected_sha256 "
-                      "(null for a new file, or the sha256 of the file to replace)", fields=["save_to"])
+                      "(null for a new file, or the sha256 of the file to replace), optionally format text or png",
+                      fields=["save_to"])
     return save_to
 
 
@@ -186,10 +196,13 @@ async def check_target(files: FileTools, save_to: dict[str, Any]) -> None:
     so a service that ran does not lose its answer to a stale target; and the root
     must allow writing there (the file tools' own scope check, nothing written)."""
     _prepare_target(files, save_to)
+    target = {"request_id": "save-to", "root": save_to["root"], "path": save_to["path"]}
     try:
-        current = await files.call("file_read", {"operation": "file_read", "request_id": "save-to",
-                                                 "root": save_to["root"], "path": save_to["path"],
-                                                 "start_line": 1, "line_count": 1})
+        if save_to.get("format") == "png":
+            current = await files.call("file_read_bytes", {**target, "operation": "file_read_bytes", "length": 1})
+        else:
+            current = await files.call("file_read", {**target, "operation": "file_read",
+                                                     "start_line": 1, "line_count": 1})
     except Refused as refusal:
         if refusal.code != "not_found":
             raise
@@ -221,6 +234,36 @@ def answer_text(answer: dict[str, object]) -> str:
             and "structuredContent" not in answer):
         return str(content[0]["text"])
     return json.dumps(answer, ensure_ascii=False, indent=2) + "\n"
+
+
+def _png_data(answer: dict[str, object], max_bytes: int) -> bytes:
+    """Decode and verify the inline PNG record before it reaches FileTools."""
+    if answer.get("isError"):
+        raise Refused("invalid_request", "save_to png requires a successful service answer")
+    payload: object = answer.get("structuredContent", answer)
+    if "structuredContent" not in answer and "content" in answer:
+        try:
+            payload = json.loads(answer_text(answer))
+        except (ValueError, RecursionError):
+            payload = None
+    if not isinstance(payload, dict) or payload.get("mime_type") != "image/png":
+        raise Refused("invalid_request", "save_to png requires an inline image/png record")
+    encoded = payload.get("data")
+    size = payload.get("bytes")
+    if not isinstance(encoded, str) or type(size) is not int:
+        raise Refused("invalid_request", "save_to png requires data and an integer byte count")
+    if size > max_bytes or len(encoded) > 4 * ((max_bytes + 2) // 3):
+        raise Refused("limit", "file exceeds write limit")
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error):
+        raise Refused("invalid_request", "save_to png received invalid base64") from None
+    if len(data) > max_bytes:
+        raise Refused("limit", "file exceeds write limit")
+    if (not data.startswith(PNG_SIGNATURE) or size != len(data)
+            or payload.get("sha256") != hashlib.sha256(data).hexdigest()):
+        raise Refused("invalid_request", "save_to png received bytes that do not match the PNG record")
+    return data
 
 
 def _receipt(save_to: dict[str, Any], answer: dict[str, object], written: dict[str, object],
@@ -261,9 +304,15 @@ async def save(files: FileTools, save_to: dict[str, Any], answer: dict[str, obje
 
     An answer larger than `max_inline_answer` (the caller's own result limit;
     None: MAX_INLINE_ANSWER) comes back as its size with `service_ran`."""
-    write = asyncio.ensure_future(files.call("file_write", {
-        "operation": "file_write", "request_id": "save-to", "root": save_to["root"], "path": save_to["path"],
-        "content": answer_text(answer), "expected_sha256": save_to["expected_sha256"]}))
+    async def write_answer() -> dict[str, object]:
+        if save_to.get("format") == "png":
+            data = _png_data(answer, files.policy.limits["max_file_bytes"])
+            return await files.write_whole(save_to["root"], save_to["path"], save_to["expected_sha256"], data)
+        target = {"request_id": "save-to", "root": save_to["root"], "path": save_to["path"],
+                  "expected_sha256": save_to["expected_sha256"]}
+        return await files.call("file_write", {**target, "operation": "file_write", "content": answer_text(answer)})
+
+    write = asyncio.create_task(write_answer())
 
     def late(landed_after: str) -> Callable[[asyncio.Future[dict[str, object]]], None]:
         def report(task: asyncio.Future[dict[str, object]]) -> None:

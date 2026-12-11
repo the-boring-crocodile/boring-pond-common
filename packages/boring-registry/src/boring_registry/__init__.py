@@ -32,8 +32,11 @@ PING_INTERVAL_SECONDS = 3.0
 # How long the Pond waits for one service call, and what a service keeps back
 # for sending its answer: a service behind a Pond answers within the difference.
 # A service not registered with a Pond has no such bound.
-POND_CALL_SECONDS = 30.0
+FOREGROUND_REQUEST_SECONDS = 103
+REPLY_MARGIN_SECONDS = 5.0
+POND_CALL_SECONDS = FOREGROUND_REQUEST_SECONDS - REPLY_MARGIN_SECONDS
 POND_CALL_MARGIN_SECONDS = 2.0
+POND_BUDGET_HEADER = "pond-budget-ms"
 PING_TIMEOUT_SECONDS = 1.0
 DROP_AFTER_MISSES = 10
 # Heartbeat names are liveness hints, not authentication. Periodically repair
